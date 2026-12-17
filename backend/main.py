@@ -195,6 +195,31 @@ def get_me(user: User = Depends(get_current_user)):
     return user
 
 
+@app.get("/auth/me/firms")
+def get_my_firms(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    memberships = db.query(
+        Membership.firm_id,
+        Firm.name,
+        Membership.role,
+    ).join(
+        Firm,
+        Firm.id == Membership.firm_id,
+    ).filter(
+        Membership.user_id == user.id
+    ).all()
+
+    return [
+        {
+            "firm_id": membership.firm_id,
+            "firm_name": membership.name,
+            "role": membership.role,
+        }
+        for membership in memberships
+    ]
+
 # ---------------- CLIENT WORKSPACES ----------------
 
 @app.post(
