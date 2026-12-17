@@ -1,6 +1,8 @@
 
 import hashlib
 import json
+import secrets
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import (
@@ -27,6 +29,7 @@ from backend.models import (
     DocumentPage,
     ProcessingJob,
     InvoiceExtraction,
+    FirmInvitation,
 )
 from backend.schemas import (
     RegisterRequest,
@@ -37,6 +40,7 @@ from backend.schemas import (
     ClientResponse,
     AssignmentRequest,
     MemberCreateRequest,
+    InvitationCreateRequest,
     DocumentResponse,
     DocumentUploadResponse,
 )
@@ -116,46 +120,49 @@ def health(db: Session = Depends(get_db)):
 )
 def register(data: RegisterRequest, db: Session = Depends(get_db)):
     email = data.email.strip().lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
 
-    existing_user = db.query(User).filter(
-        User.email == email
-    ).first()
+    mode = (data.mode or "create").strip().lower()
+    if mode not in ("create", "join"):
+        raise HTTPException(status_code=400, detail="Registration mode must be create or join")
 
-    if existing_user:
-        raise HTTPException(
-            status_code=409,
-            detail="An account with this email already exists",
-        )
-
-    user = User(
-        full_name=data.full_name.strip(),
-        email=email,
-        password_hash=hash_password(data.password),
-        is_active=True,
-    )
-
+    user = User(full_name=data.full_name.strip(), email=email,
+                password_hash=hash_password(data.password), is_active=True)
     try:
         db.add(user)
         db.flush()
 
-        firm = Firm(name=data.firm_name.strip())
-        db.add(firm)
-        db.flush()
+        if mode == "create":
+            firm_name = (data.firm_name or "").strip()
+            if len(firm_name) < 2:
+                raise HTTPException(status_code=422, detail="Firm name is required when creating a firm")
+            firm = Firm(name=firm_name)
+            db.add(firm)
+            db.flush()
+            db.add(Membership(firm_id=firm.id, user_id=user.id, role="owner"))
+        else:
+            code = (data.invitation_code or "").strip()
+            if not code:
+                raise HTTPException(status_code=422, detail="An invitation code is required to join a firm")
+            code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+            invitation = db.query(FirmInvitation).filter(
+                FirmInvitation.token_hash == code_hash,
+                FirmInvitation.email == email,
+                FirmInvitation.used_at.is_(None),
+                FirmInvitation.revoked_at.is_(None),
+                FirmInvitation.expires_at > datetime.utcnow(),
+            ).with_for_update().first()
+            if not invitation:
+                raise HTTPException(status_code=400, detail="Invitation is invalid, expired, revoked, or does not match this email")
+            db.add(Membership(firm_id=invitation.firm_id, user_id=user.id, role=invitation.role))
+            invitation.used_at = datetime.utcnow()
 
-        membership = Membership(
-            firm_id=firm.id,
-            user_id=user.id,
-            role="owner",
-        )
-
-        db.add(membership)
         db.commit()
-
-        return {
-            "access_token": create_access_token(user.id),
-            "token_type": "bearer",
-        }
-
+        return {"access_token": create_access_token(user.id), "token_type": "bearer"}
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise
@@ -364,6 +371,61 @@ def check_client_access(
         "client_id": client.id,
         "client_name": client.name,
     }
+
+
+# ---------------- FIRM INVITATIONS ----------------
+
+@app.post("/firms/{firm_id}/invitations", status_code=status.HTTP_201_CREATED)
+def create_firm_invitation(
+    firm_id: int, data: InvitationCreateRequest,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    membership = get_firm_membership(firm_id, user, db)
+    if membership.role not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only owners and admins can invite members")
+    email = data.email.strip().lower()
+    role = data.role.strip().lower()
+    if role not in ("accountant", "viewer"):
+        raise HTTPException(status_code=400, detail="Allowed roles: accountant, viewer")
+    if db.query(User).filter(User.email == email).first() and db.query(Membership).filter(
+        Membership.firm_id == firm_id, Membership.user_id == db.query(User.id).filter(User.email == email).scalar_subquery()
+    ).first():
+        raise HTTPException(status_code=409, detail="This user is already a member of the firm")
+    raw_code = secrets.token_urlsafe(32)
+    invitation = FirmInvitation(
+        firm_id=firm_id, email=email, role=role,
+        token_hash=hashlib.sha256(raw_code.encode("utf-8")).hexdigest(),
+        expires_at=datetime.utcnow() + timedelta(days=7), created_by=user.id,
+    )
+    db.add(invitation)
+    db.commit()
+    return {"message": "Invitation created", "email": email, "role": role,
+            "invitation_code": raw_code, "expires_at": invitation.expires_at.isoformat()}
+
+@app.get("/firms/{firm_id}/invitations")
+def list_firm_invitations(
+    firm_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    membership = get_firm_membership(firm_id, user, db)
+    if membership.role not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only owners and admins can view invitations")
+    rows = db.query(FirmInvitation).filter(FirmInvitation.firm_id == firm_id,
+        FirmInvitation.used_at.is_(None), FirmInvitation.revoked_at.is_(None)).order_by(FirmInvitation.id.desc()).all()
+    return [{"id": x.id, "email": x.email, "role": x.role, "expires_at": x.expires_at.isoformat()} for x in rows]
+
+@app.delete("/firms/{firm_id}/invitations/{invitation_id}")
+def revoke_firm_invitation(
+    firm_id: int, invitation_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    membership = get_firm_membership(firm_id, user, db)
+    if membership.role not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only owners and admins can revoke invitations")
+    invitation = db.query(FirmInvitation).filter(FirmInvitation.id == invitation_id, FirmInvitation.firm_id == firm_id).first()
+    if not invitation:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+    invitation.revoked_at = datetime.utcnow()
+    db.commit()
+    return {"message": "Invitation revoked"}
 
 
 # ---------------- FIRM MEMBER MANAGEMENT ----------------

@@ -162,3 +162,18 @@ class InvoiceExtraction(Base):
     )
     data_json = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class FirmInvitation(Base):
+    __tablename__ = "firm_invitations"
+
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False, index=True)
+    email = Column(String(255), nullable=False, index=True)
+    role = Column(String(30), nullable=False, default="accountant")
+    token_hash = Column(String(64), nullable=False, unique=True, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)

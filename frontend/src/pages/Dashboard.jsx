@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   ArrowUpRight,
-  Bell,
   BriefcaseBusiness,
   CheckCircle2,
   ChevronDown,
@@ -17,44 +16,38 @@ import {
   LogOut,
   Menu,
   Plus,
-  Search,
-  Settings,
   ShieldCheck,
   Upload,
   Users,
   X,
   AlertCircle,
+  Bot,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import api, { getApiError } from '../services/api'
+import DocumentsPanel from './DocumentsPanel'
+import AIAssistant from '../components/AIAssistant'
+
+import FirmMembersPanel from '../components/FirmMembersPanel'
 
 const navigation = [
   { label: 'Overview', icon: LayoutDashboard },
   { label: 'Documents', icon: FolderOpen },
-  { label: 'AI Assistant', icon: Activity },
+  { label: 'AI Assistant', icon: Bot },
+  { label: 'Team', icon: Users },
 ]
-
-function formatDate(value) {
-  if (!value) return '—'
-
-  return new Date(value).toLocaleDateString('en-IN', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  })
-}
 
 function StatusBadge({ status }) {
   const styles = {
-    Ready: 'bg-emerald-50 text-emerald-700 ring-emerald-600/15',
-    Queued: 'bg-amber-50 text-amber-700 ring-amber-600/15',
-    Processing: 'bg-blue-50 text-blue-700 ring-blue-600/15',
-    Failed: 'bg-red-50 text-red-700 ring-red-600/15',
+    Ready: 'bg-emerald-50 text-emerald-700',
+    Queued: 'bg-amber-50 text-amber-700',
+    Processing: 'bg-blue-50 text-blue-700',
+    Failed: 'bg-red-50 text-red-700',
   }
 
   return (
-    <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${styles[status] || 'bg-slate-100 text-slate-600 ring-slate-500/10'}`}>
+    <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${styles[status] || 'bg-slate-100 text-slate-600'}`}>
       {status || 'Unknown'}
     </span>
   )
@@ -98,13 +91,13 @@ export default function Dashboard() {
   const [mobileMenu, setMobileMenu] = useState(false)
   const [activeNavigation, setActiveNavigation] = useState('Overview')
 
-  const loadDocuments = useCallback(async (firmId, clientId) => {
+  const loadDocuments = useCallback(async (firmId, clientId, showLoader = false) => {
     if (!firmId || !clientId) {
       setDocuments([])
       return
     }
 
-    setDocumentsLoading(true)
+    if (showLoader) setDocumentsLoading(true)
 
     try {
       const response = await api.get(
@@ -114,23 +107,8 @@ export default function Dashboard() {
     } catch (err) {
       setError(getApiError(err))
     } finally {
-      setDocumentsLoading(false)
+      if (showLoader) setDocumentsLoading(false)
     }
-  }, [])
-
-  const loadClients = useCallback(async (firmId) => {
-    if (!firmId) return
-
-    const response = await api.get(`/firms/${firmId}/clients`)
-    setClients(response.data)
-
-    setSelectedClient((current) => {
-      if (current && response.data.some((item) => item.id === current.id)) {
-        return response.data.find((item) => item.id === current.id)
-      }
-
-      return response.data[0] || null
-    })
   }, [])
 
   useEffect(() => {
@@ -142,7 +120,6 @@ export default function Dashboard() {
         setError('')
 
         const response = await api.get('/auth/me/firms')
-
         if (!active) return
 
         setFirms(response.data)
@@ -175,11 +152,18 @@ export default function Dashboard() {
   }, [])
 
   useEffect(() => {
-    if (firm && selectedClient) {
-      loadDocuments(firm.firm_id, selectedClient.id)
-    } else {
+    if (!firm || !selectedClient) {
       setDocuments([])
+      return
     }
+
+    loadDocuments(firm.firm_id, selectedClient.id, true)
+
+    const timer = window.setInterval(() => {
+      loadDocuments(firm.firm_id, selectedClient.id)
+    }, 5000)
+
+    return () => window.clearInterval(timer)
   }, [firm, selectedClient, loadDocuments])
 
   const stats = useMemo(() => ({
@@ -193,7 +177,6 @@ export default function Dashboard() {
 
   const handleCreateClient = async (event) => {
     event.preventDefault()
-
     if (!firm || !clientName.trim()) return
 
     try {
@@ -206,7 +189,6 @@ export default function Dashboard() {
       )
 
       const newClient = response.data
-
       setClients((current) => [newClient, ...current])
       setSelectedClient(newClient)
       setClientName('')
@@ -216,11 +198,6 @@ export default function Dashboard() {
     } finally {
       setCreatingClient(false)
     }
-  }
-
-  const handleLogout = () => {
-    logout()
-    navigate('/login', { replace: true })
   }
 
   const changeFirm = async (firmId) => {
@@ -234,7 +211,9 @@ export default function Dashboard() {
       setError('')
       setFirm(nextFirm)
       setSelectedClient(null)
+      setClients([])
       setDocuments([])
+      setActiveNavigation('Overview')
 
       const response = await api.get(
         `/firms/${nextFirm.firm_id}/clients`
@@ -246,6 +225,18 @@ export default function Dashboard() {
       setError(getApiError(err))
       setClients([])
     }
+  }
+
+  const handleLogout = () => {
+    logout()
+    navigate('/login', { replace: true })
+  }
+
+  const navigateTo = (label) => {
+    setActiveNavigation(label)
+    setMobileMenu(false)
+    setError('')
+    window.scrollTo({ top: 0, behavior: 'auto' })
   }
 
   const greetingName = user?.full_name?.split(' ')[0] || 'there'
@@ -315,26 +306,22 @@ export default function Dashboard() {
           </p>
 
           <nav className="space-y-1">
-            {navigation.map((item) => {
+            {navigation
+              .filter((item) =>
+                item.label !== 'Team' || ['owner', 'admin'].includes(firm?.role)
+              )
+              .map((item) => {
               const Icon = item.icon
               const active = activeNavigation === item.label
 
               return (
                 <button
                   key={item.label}
-                  onClick={() => {
-                    setActiveNavigation(item.label)
-                    setMobileMenu(false)
-                  }}
+                  onClick={() => navigateTo(item.label)}
                   className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm font-medium transition ${active ? 'bg-indigo-50 text-indigo-700' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800'}`}
                 >
                   <Icon size={18} />
                   {item.label}
-                  {item.label === 'AI Assistant' && (
-                    <span className="ml-auto rounded-md bg-slate-100 px-2 py-0.5 text-[10px] text-slate-400">
-                      Soon
-                    </span>
-                  )}
                 </button>
               )
             })}
@@ -402,9 +389,9 @@ export default function Dashboard() {
           </div>
         </header>
 
-        <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8">
+        <main className="mx-auto max-w-7xl space-y-8 px-5 py-8 sm:px-8">
           {error && (
-            <div role="alert" className="mb-6 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+            <div role="alert" className="flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
               <AlertCircle className="mt-0.5 shrink-0" size={18} />
               <span className="flex-1">{error}</span>
               <button onClick={() => setError('')} aria-label="Dismiss error">
@@ -413,274 +400,250 @@ export default function Dashboard() {
             </div>
           )}
 
-          <div className="mb-8 flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
-            <div>
-              <p className="text-sm font-medium text-indigo-600">
-                YOUR WORKSPACE
-              </p>
-              <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">
-                Good day, {greetingName}.
-              </h1>
-              <p className="mt-2 text-sm text-slate-500">
-                Here's what's happening with your documents today.
-              </p>
+          <div hidden={activeNavigation !== 'Overview'}>
+          <section id="overview" className="scroll-mt-24">
+            <div className="mb-8 flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+              <div>
+                <p className="text-sm font-medium text-indigo-600">YOUR WORKSPACE</p>
+                <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">
+                  Good day, {greetingName}.
+                </h1>
+                <p className="mt-2 text-sm text-slate-500">
+                  Here's what's happening with your documents today.
+                </p>
+              </div>
+              <button
+                onClick={() => setShowCreateClient(true)}
+                disabled={!firm || !['owner', 'admin'].includes(firm.role)}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-600/15 transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Plus size={18} />
+                Add client workspace
+              </button>
             </div>
 
-            <button
-              onClick={() => setShowCreateClient(true)}
-              disabled={!firm || !['owner', 'admin'].includes(firm.role)}
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-600/15 transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Plus size={18} />
-              Add client workspace
-            </button>
-          </div>
-
-          <div className="mb-7 flex flex-col gap-3 rounded-2xl border border-indigo-100 bg-gradient-to-r from-indigo-50 to-white p-5 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-500">
-                Active firm
-              </p>
-              <h2 className="mt-1 text-lg font-bold text-slate-900">
-                {firm?.firm_name || 'No firm available'}
-              </h2>
-              <p className="mt-1 text-sm text-slate-500">
-                {firm?.role ? `${firm.role.charAt(0).toUpperCase()}${firm.role.slice(1)} access` : 'No membership found'}
-              </p>
+            <div className="mb-7 flex flex-col gap-3 rounded-2xl border border-indigo-100 bg-gradient-to-r from-indigo-50 to-white p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wider text-indigo-500">Active firm</p>
+                <h2 className="mt-1 text-lg font-bold text-slate-900">
+                  {firm?.firm_name || 'No firm available'}
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  {firm?.role ? `${firm.role.charAt(0).toUpperCase()}${firm.role.slice(1)} access` : 'No membership found'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-medium text-emerald-700">
+                <CheckCircle2 size={16} />
+                Membership verified by backend
+              </div>
             </div>
-            <div className="flex items-center gap-2 text-xs font-medium text-emerald-700">
-              <CheckCircle2 size={16} />
-              Membership verified by backend
+
+            <div className="mb-7 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <StatCard title="Total documents" value={stats.total} subtitle="In the selected client workspace" icon={FileText} iconClass="bg-indigo-50 text-indigo-600" />
+              <StatCard title="Ready documents" value={stats.ready} subtitle="Available for search and questions" icon={FileCheck2} iconClass="bg-emerald-50 text-emerald-600" />
+              <StatCard title="Processing" value={stats.processing} subtitle="Queued or currently processing" icon={Clock3} iconClass="bg-amber-50 text-amber-600" />
+              <StatCard title="Failed" value={stats.failed} subtitle="Documents requiring attention" icon={AlertCircle} iconClass="bg-red-50 text-red-600" />
             </div>
-          </div>
 
-          <div className="mb-7 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <StatCard
-              title="Total documents"
-              value={stats.total}
-              subtitle="In the selected client workspace"
-              icon={FileText}
-              iconClass="bg-indigo-50 text-indigo-600"
-            />
-            <StatCard
-              title="Ready documents"
-              value={stats.ready}
-              subtitle="Available for search and questions"
-              icon={FileCheck2}
-              iconClass="bg-emerald-50 text-emerald-600"
-            />
-            <StatCard
-              title="Processing"
-              value={stats.processing}
-              subtitle="Queued or currently processing"
-              icon={Clock3}
-              iconClass="bg-amber-50 text-amber-600"
-            />
-            <StatCard
-              title="Failed"
-              value={stats.failed}
-              subtitle="Documents requiring attention"
-              icon={AlertCircle}
-              iconClass="bg-red-50 text-red-600"
-            />
-          </div>
+            <div className="grid gap-6 xl:grid-cols-[1.5fr_1fr]">
+              <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+                <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-slate-900">Client workspaces</h3>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Select a client to view its documents.
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">
+                    {clients.length} clients
+                  </span>
+                </div>
 
-          <div className="mb-7 grid gap-6 xl:grid-cols-[1.5fr_1fr]">
-            <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-              <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+                {clients.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 px-5 py-10 text-center">
+                    <Users className="mx-auto text-slate-300" size={30} />
+                    <p className="mt-3 font-semibold text-slate-700">No client workspaces yet</p>
+                    <p className="mx-auto mt-1 max-w-sm text-sm text-slate-400">
+                      Create your first client workspace to start organizing documents.
+                    </p>
+                    {firm && ['owner', 'admin'].includes(firm.role) && (
+                      <button
+                        onClick={() => setShowCreateClient(true)}
+                        className="mt-5 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+                      >
+                        <Plus size={16} />
+                        Create first client
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {clients.map((client) => (
+                      <button
+                        key={client.id}
+                        onClick={() => setSelectedClient(client)}
+                        className={`flex w-full items-center justify-between rounded-xl border p-4 text-left transition ${selectedClient?.id === client.id ? 'border-indigo-200 bg-indigo-50/70' : 'border-slate-100 hover:border-slate-200 hover:bg-slate-50'}`}
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <div className={`rounded-xl p-2.5 ${selectedClient?.id === client.id ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>
+                            <BriefcaseBusiness size={19} />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold text-slate-800">{client.name}</p>
+                            <p className="mt-1 text-xs text-slate-400">Client workspace · #{client.id}</p>
+                          </div>
+                        </div>
+                        {selectedClient?.id === client.id && (
+                          <CheckCircle2 className="shrink-0 text-indigo-600" size={19} />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+                <div className="mb-5">
+                  <h3 className="font-bold text-slate-900">Quick actions</h3>
+                  <p className="mt-1 text-xs text-slate-400">Common document workflows.</p>
+                </div>
+                <div className="space-y-3">
+                  <button
+                    onClick={() => navigateTo('Documents')}
+                    disabled={!selectedClient}
+                    className="flex w-full items-center gap-4 rounded-xl border border-slate-200 p-4 text-left transition hover:border-indigo-200 hover:bg-indigo-50/50 disabled:opacity-50"
+                  >
+                    <div className="rounded-xl bg-indigo-50 p-3 text-indigo-600"><Upload size={20} /></div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-slate-800">Upload documents</p>
+                      <p className="mt-1 text-xs text-slate-400">Add PDFs and scanned invoices</p>
+                    </div>
+                    <ArrowUpRight size={17} className="text-slate-400" />
+                  </button>
+
+                  <button
+                    onClick={() => navigateTo('Documents')}
+                    className="flex w-full items-center gap-4 rounded-xl border border-slate-200 p-4 text-left transition hover:border-indigo-200 hover:bg-indigo-50/50"
+                  >
+                    <div className="rounded-xl bg-emerald-50 p-3 text-emerald-600"><FolderOpen size={20} /></div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-slate-800">Browse documents</p>
+                      <p className="mt-1 text-xs text-slate-400">Review files and processing status</p>
+                    </div>
+                    <ArrowUpRight size={17} className="text-slate-400" />
+                  </button>
+
+                  <button
+                    onClick={() => navigateTo('AI Assistant')}
+                    disabled={!selectedClient}
+                    className="flex w-full items-center gap-4 rounded-xl border border-slate-200 p-4 text-left transition hover:border-indigo-200 hover:bg-indigo-50/50 disabled:opacity-50"
+                  >
+                    <div className="rounded-xl bg-violet-50 p-3 text-violet-600"><Activity size={20} /></div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-slate-800">Ask your documents</p>
+                      <p className="mt-1 text-xs text-slate-400">Get answers with page citations</p>
+                    </div>
+                    <ArrowUpRight size={17} className="text-slate-400" />
+                  </button>
+                </div>
+              </section>
+            </div>
+
+            <section className="mt-7 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-6">
                 <div>
-                  <h3 className="font-bold text-slate-900">Client workspaces</h3>
+                  <h3 className="font-bold text-slate-900">Recent documents</h3>
                   <p className="mt-1 text-xs text-slate-400">
-                    Select a client to view its documents.
+                    {selectedClient ? `Files in ${selectedClient.name}` : 'Select a client workspace to view files'}
                   </p>
                 </div>
-                <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">
-                  {clients.length} clients
-                </span>
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Activity size={15} />
+                  Live from your workspace
+                </div>
               </div>
 
-              {clients.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-300 px-5 py-10 text-center">
-                  <Users className="mx-auto text-slate-300" size={30} />
-                  <p className="mt-3 font-semibold text-slate-700">
-                    No client workspaces yet
+              {!selectedClient ? (
+                <div className="px-6 py-12 text-center text-sm text-slate-400">
+                  Create or select a client workspace to get started.
+                </div>
+              ) : documentsLoading ? (
+                <div className="flex items-center justify-center gap-3 px-6 py-12 text-sm text-slate-400">
+                  <LoaderCircle className="animate-spin" size={18} />
+                  Loading documents...
+                </div>
+              ) : documents.length === 0 ? (
+                <div className="px-6 py-12 text-center">
+                  <FileText className="mx-auto text-slate-300" size={32} />
+                  <p className="mt-3 font-semibold text-slate-700">No documents uploaded</p>
+                  <p className="mt-1 text-sm text-slate-400">
+                    Uploaded files will appear here with their processing status.
                   </p>
-                  <p className="mx-auto mt-1 max-w-sm text-sm text-slate-400">
-                    Create your first client workspace to start organizing documents.
-                  </p>
-                  {firm && ['owner', 'admin'].includes(firm.role) && (
-                    <button
-                      onClick={() => setShowCreateClient(true)}
-                      className="mt-5 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
-                    >
-                      <Plus size={16} />
-                      Create first client
-                    </button>
-                  )}
                 </div>
               ) : (
-                <div className="space-y-2">
-                  {clients.map((client) => (
-                    <button
-                      key={client.id}
-                      onClick={() => setSelectedClient(client)}
-                      className={`flex w-full items-center justify-between rounded-xl border p-4 text-left transition ${selectedClient?.id === client.id ? 'border-indigo-200 bg-indigo-50/70' : 'border-slate-100 hover:border-slate-200 hover:bg-slate-50'}`}
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <div className={`rounded-xl p-2.5 ${selectedClient?.id === client.id ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>
-                          <BriefcaseBusiness size={19} />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold text-slate-800">
-                            {client.name}
-                          </p>
-                          <p className="mt-1 text-xs text-slate-400">
-                            Client workspace · #{client.id}
-                          </p>
-                        </div>
-                      </div>
-                      {selectedClient?.id === client.id && (
-                        <CheckCircle2 className="shrink-0 text-indigo-600" size={19} />
-                      )}
-                    </button>
-                  ))}
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[650px] text-left">
+                    <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      <tr>
+                        <th className="px-6 py-4">Document</th>
+                        <th className="px-6 py-4">Uploaded</th>
+                        <th className="px-4 py-4">Extraction</th>
+                        <th className="px-4 py-4">Indexing</th>
+                        <th className="px-6 py-4">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {documents.slice(0, 8).map((document) => (
+                        <tr key={document.id} className="hover:bg-slate-50/70">
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-3">
+                              <div className="rounded-lg bg-indigo-50 p-2 text-indigo-600"><FileText size={17} /></div>
+                              <div>
+                                <p className="max-w-[240px] truncate text-sm font-semibold text-slate-700">{document.filename}</p>
+                                <p className="mt-1 text-xs text-slate-400">{((document.size_bytes || 0) / 1024).toFixed(1)} KB</p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 text-sm text-slate-500">
+                            {document.created_at ? new Date(document.created_at).toLocaleDateString('en-IN') : '—'}
+                          </td>
+                          <td className="px-4 py-4 text-xs text-slate-500">{document.extraction_status}</td>
+                          <td className="px-4 py-4 text-xs text-slate-500">{document.indexing_status}</td>
+                          <td className="px-6 py-4"><StatusBadge status={document.status} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </section>
-
-            <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-              <div className="mb-5">
-                <h3 className="font-bold text-slate-900">Quick actions</h3>
-                <p className="mt-1 text-xs text-slate-400">
-                  Common document workflows.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <button
-                  onClick={() => setActiveNavigation('Documents')}
-                  disabled={!selectedClient}
-                  className="flex w-full items-center gap-4 rounded-xl border border-slate-200 p-4 text-left transition hover:border-indigo-200 hover:bg-indigo-50/50 disabled:opacity-50"
-                >
-                  <div className="rounded-xl bg-indigo-50 p-3 text-indigo-600">
-                    <Upload size={20} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-slate-800">Upload documents</p>
-                    <p className="mt-1 text-xs text-slate-400">Add PDFs and scanned invoices</p>
-                  </div>
-                  <ArrowUpRight size={17} className="text-slate-400" />
-                </button>
-
-                <button
-                  onClick={() => setActiveNavigation('Documents')}
-                  className="flex w-full items-center gap-4 rounded-xl border border-slate-200 p-4 text-left transition hover:border-indigo-200 hover:bg-indigo-50/50"
-                >
-                  <div className="rounded-xl bg-emerald-50 p-3 text-emerald-600">
-                    <FolderOpen size={20} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-slate-800">Browse documents</p>
-                    <p className="mt-1 text-xs text-slate-400">Review files and processing status</p>
-                  </div>
-                  <ArrowUpRight size={17} className="text-slate-400" />
-                </button>
-
-                <div className="flex items-center gap-4 rounded-xl border border-dashed border-slate-200 p-4 opacity-70">
-                  <div className="rounded-xl bg-violet-50 p-3 text-violet-600">
-                    <Activity size={20} />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-slate-800">Ask your documents</p>
-                    <p className="mt-1 text-xs text-slate-400">AI assistant is next on our roadmap</p>
-                  </div>
-                </div>
-              </div>
-            </section>
+          </section>
           </div>
 
-          <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-6">
-              <div>
-                <h3 className="font-bold text-slate-900">Recent documents</h3>
-                <p className="mt-1 text-xs text-slate-400">
-                  {selectedClient ? `Files in ${selectedClient.name}` : 'Select a client workspace to view files'}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 text-xs text-slate-400">
-                <Activity size={15} />
-                Live from your workspace
-              </div>
-            </div>
-
-            {!selectedClient ? (
-              <div className="px-6 py-12 text-center text-sm text-slate-400">
-                Create or select a client workspace to get started.
-              </div>
-            ) : documentsLoading ? (
-              <div className="flex items-center justify-center gap-3 px-6 py-12 text-sm text-slate-400">
-                <LoaderCircle className="animate-spin" size={18} />
-                Loading documents...
-              </div>
-            ) : documents.length === 0 ? (
-              <div className="px-6 py-12 text-center">
-                <FileText className="mx-auto text-slate-300" size={32} />
-                <p className="mt-3 font-semibold text-slate-700">No documents uploaded</p>
-                <p className="mt-1 text-sm text-slate-400">
-                  Uploaded files will appear here with their processing status.
-                </p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[650px] text-left">
-                  <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    <tr>
-                      <th className="px-6 py-4">Document</th>
-                      <th className="px-6 py-4">Uploaded</th>
-                      <th className="px-6 py-4">Extraction</th>
-                      <th className="px-6 py-4">Indexing</th>
-                      <th className="px-6 py-4">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {documents.slice(0, 8).map((document) => (
-                      <tr key={document.id} className="hover:bg-slate-50/70">
-                        <td className="px-6 py-4">
-                          <div className="flex items-center gap-3">
-                            <div className="rounded-lg bg-indigo-50 p-2 text-indigo-600">
-                              <FileText size={17} />
-                            </div>
-                            <div>
-                              <p className="max-w-[240px] truncate text-sm font-semibold text-slate-700">
-                                {document.filename}
-                              </p>
-                              <p className="mt-1 text-xs text-slate-400">
-                                {(document.size_bytes / 1024).toFixed(1)} KB
-                              </p>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-6 py-4 text-sm text-slate-500">
-                          {formatDate(document.created_at)}
-                        </td>
-                        <td className="px-6 py-4 text-xs text-slate-500">
-                          {document.extraction_status}
-                        </td>
-                        <td className="px-6 py-4 text-xs text-slate-500">
-                          {document.indexing_status}
-                        </td>
-                        <td className="px-6 py-4">
-                          <StatusBadge status={document.status} />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+          <section id="document-management" hidden={activeNavigation !== 'Documents'} className="min-h-[calc(100vh-10rem)]">
+            <DocumentsPanel key={`${firm?.firm_id}-${selectedClient?.id}`} firm={firm} client={selectedClient} />
           </section>
 
-          <p className="mt-8 text-center text-xs text-slate-400">
+          <section hidden={activeNavigation !== 'AI Assistant'} className="min-h-[calc(100vh-10rem)]">
+            <AIAssistant
+              key={`${firm?.firm_id}-${selectedClient?.id}`}
+              firm={firm}
+              client={selectedClient}
+              documents={documents}
+            />
+          </section>
+
+          {firm && ['owner', 'admin'].includes(firm.role) && (
+            <section id="firm-members" hidden={activeNavigation !== 'Team'} className="min-h-[calc(100vh-10rem)]">
+              <FirmMembersPanel
+                key={firm.firm_id}
+                firm={firm}
+                clients={clients}
+              />
+            </section>
+          )}
+
+          <p className="pt-2 text-center text-xs text-slate-400">
             Practice Desk · Secure document intelligence for accounting practices
           </p>
         </main>
@@ -694,9 +657,7 @@ export default function Dashboard() {
                 <div className="mb-3 inline-flex rounded-xl bg-indigo-50 p-3 text-indigo-600">
                   <Users size={21} />
                 </div>
-                <h2 className="text-xl font-bold text-slate-900">
-                  Add client workspace
-                </h2>
+                <h2 className="text-xl font-bold text-slate-900">Add client workspace</h2>
                 <p className="mt-1 text-sm text-slate-500">
                   Create a separate workspace for a client.
                 </p>

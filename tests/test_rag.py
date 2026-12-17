@@ -210,7 +210,11 @@ def test_rag_abstains_when_evidence_does_not_answer_question(
 
     assert payload["status"] == "insufficient_evidence"
     assert payload["answer_mode"] == "abstention"
-    assert payload["citations"]
+    assert payload["citations"] == []
+    assert payload["evidence"]
+    assert payload["evidence"][0]["filename"] == "agreement.pdf"
+    assert payload["evidence"][0]["page_number"] == 1
+    assert payload["evidence"][0]["url"].endswith("/pages/1")
 
 
 def test_document_scoped_question_passes_document_filter(
@@ -580,3 +584,434 @@ def test_rag_cache_isolated_between_clients(
         first_response.json()["evidence"][0]["document_id"]
         != second_response.json()["evidence"][0]["document_id"]
     )
+
+
+# ---------------------------------------------------------
+# GROQ PROVIDER INTEGRATION TESTS
+# ---------------------------------------------------------
+
+def test_groq_provider_uses_configured_model_and_openai_compatible_endpoint(
+    monkeypatch,
+):
+    import sys
+    from types import SimpleNamespace
+    from backend import rag_routes
+
+    captured = {}
+
+    class FakeCompletions:
+        @staticmethod
+        def create(**kwargs):
+            captured["request"] = kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps({
+                                "has_answer": True,
+                                "answer": "The payment term is 30 days.",
+                                "potential_conflict": False,
+                            })
+                        )
+                    )
+                ]
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+            self.chat = SimpleNamespace(
+                completions=FakeCompletions()
+            )
+
+    import json
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(OpenAI=FakeOpenAI),
+    )
+
+    result, status = rag_routes.generate_llm_answer(
+        "What is the payment term?",
+        [{
+            "filename": "agreement.pdf",
+            "page_number": 4,
+            "content": "Payment is due within 30 days.",
+        }],
+    )
+
+    assert status == "available"
+    assert result["has_answer"] is True
+    assert result["answer"] == "The payment term is 30 days."
+    assert result["model"] == "openai/gpt-oss-20b"
+    assert captured["client"]["api_key"] == "test-groq-key"
+    assert captured["client"]["base_url"] == (
+        "https://api.groq.com/openai/v1"
+    )
+    assert captured["request"]["model"] == "openai/gpt-oss-20b"
+    assert captured["request"]["response_format"] == {
+        "type": "json_object"
+    }
+
+
+def test_groq_provider_returns_not_configured_without_api_key(
+    monkeypatch,
+):
+    from backend import rag_routes
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
+    result, status = rag_routes.generate_llm_answer(
+        "What is the payment term?",
+        [],
+    )
+
+    assert result is None
+    assert status == "not_configured"
+
+
+def test_groq_provider_failure_is_reported_for_safe_fallback(
+    monkeypatch,
+):
+    import sys
+    from types import SimpleNamespace
+    from backend import rag_routes
+
+    class BrokenOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: (_ for _ in ()).throw(
+                        RuntimeError("simulated Groq outage")
+                    )
+                )
+            )
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(OpenAI=BrokenOpenAI),
+    )
+
+    result, status = rag_routes.generate_llm_answer(
+        "What is the payment term?",
+        [{
+            "filename": "agreement.pdf",
+            "page_number": 4,
+            "content": "Payment is due within 30 days.",
+        }],
+    )
+
+    assert result is None
+    assert status == "provider_error"
+
+
+def test_groq_provider_rejects_invalid_json_response(
+    monkeypatch,
+):
+    import sys
+    from types import SimpleNamespace
+    from backend import rag_routes
+
+    class InvalidJsonOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                message=SimpleNamespace(
+                                    content="not valid json"
+                                )
+                            )
+                        ]
+                    )
+                )
+            )
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(OpenAI=InvalidJsonOpenAI),
+    )
+
+    result, status = rag_routes.generate_llm_answer(
+        "What is the payment term?",
+        [{
+            "filename": "agreement.pdf",
+            "page_number": 4,
+            "content": "Payment is due within 30 days.",
+        }],
+    )
+
+    assert result is None
+    assert status == "provider_error"
+
+
+def test_llm_response_citations_are_limited_to_retrieved_evidence(
+    rag_setup,
+    monkeypatch,
+):
+    setup = rag_setup
+    from backend import rag_routes
+
+    retrieved = evidence(
+        setup["document_one"],
+        "Payment is due within 30 days.",
+        page=4,
+    )
+
+    monkeypatch.setattr(
+        rag_routes,
+        "search_scoped",
+        lambda **kwargs: [retrieved],
+    )
+    monkeypatch.setattr(
+        rag_routes,
+        "generate_llm_answer",
+        lambda question, evidence_items: (
+            {
+                "has_answer": True,
+                "answer": "Payment is due within 30 days.",
+                "potential_conflict": False,
+            },
+            "available",
+        ),
+    )
+
+    response = setup["client"].post(
+        ask_url(setup),
+        headers=setup["headers"],
+        json={"question": "What is the payment due date?"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["answer_mode"] == "llm"
+    assert len(payload["citations"]) == 1
+    assert payload["citations"][0]["document_id"] == (
+        setup["document_one"].id
+    )
+    assert payload["citations"][0]["page_number"] == 4
+    assert "private" not in payload["citations"][0]["url"]
+
+
+def test_groq_model_change_invalidates_cached_answer(
+    rag_setup,
+    monkeypatch,
+):
+    setup = rag_setup
+    from backend import rag_routes
+
+    with rag_routes.response_cache.lock:
+        rag_routes.response_cache.items.clear()
+
+    calls = {"search": 0}
+
+    def fake_search(**kwargs):
+        calls["search"] += 1
+        return [
+            evidence(
+                setup["document_one"],
+                "Payment due date is 30 days after invoice receipt.",
+                page=4,
+            )
+        ]
+
+    monkeypatch.setattr(
+        rag_routes,
+        "search_scoped",
+        fake_search,
+    )
+    monkeypatch.setattr(
+        rag_routes,
+        "generate_llm_answer",
+        lambda question, evidence_items: (
+            None,
+            "not_configured",
+        ),
+    )
+
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+
+    request_body = {"question": "What is the payment due date?"}
+    first = setup["client"].post(
+        ask_url(setup),
+        headers=setup["headers"],
+        json=request_body,
+    )
+
+    monkeypatch.setenv("GROQ_MODEL", "a-different-model")
+
+    second = setup["client"].post(
+        ask_url(setup),
+        headers=setup["headers"],
+        json=request_body,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["cache_hit"] is False
+    assert second.json()["cache_hit"] is False
+    assert calls["search"] == 2
+
+
+# ---------------------------------------------------------
+# MULTI-PART QUESTION / CROSS-DOCUMENT RETRIEVAL REGRESSION
+# ---------------------------------------------------------
+
+def test_compound_question_bypasses_single_field_invoice_shortcut():
+    from backend.rag_routes import detect_invoice_field
+
+    question = (
+        "Who supplied the steel, who manufactured it, and what is "
+        "the manufacturer's GSTIN?"
+    )
+
+    # The word "supplier" must not cause the whole question to be
+    # short-circuited into a single structured vendor-field answer.
+    assert detect_invoice_field(question) is None
+
+    # Existing simple invoice questions retain their fast structured path.
+    assert detect_invoice_field("Who is the supplier?") == "vendor"
+    assert detect_invoice_field("What is the invoice total?") == "total_amount"
+
+
+def test_multipart_retrieval_searches_each_part_and_combines_documents(
+    rag_setup,
+    monkeypatch,
+):
+    setup = rag_setup
+    from backend import rag_routes
+
+    question = (
+        "Who supplied the steel, who manufactured it, and what is "
+        "the manufacturer's GSTIN?"
+    )
+
+    search_calls = []
+
+    def fake_search(**kwargs):
+        query = kwargs["query"]
+        search_calls.append(query)
+
+        if "GSTIN" in query or "manufacturer" in query.lower():
+            return [
+                evidence(
+                    setup["document_two"],
+                    "Manufacturer: Arcbeam Rolling Works. "
+                    "GSTIN: 05DEMOX0105A1ZX.",
+                    page=1,
+                )
+            ]
+
+        if "supplier" in query.lower() or "supplied" in query.lower():
+            return [
+                evidence(
+                    setup["document_one"],
+                    "Supplier: Rivetlane Metals Distribution.",
+                    page=1,
+                )
+            ]
+
+        return [
+            evidence(
+                setup["document_one"],
+                "Supplier: Rivetlane Metals Distribution.",
+                page=1,
+            )
+        ]
+
+    llm_inputs = {}
+
+    def fake_llm(received_question, evidence_items):
+        llm_inputs["question"] = received_question
+        llm_inputs["evidence"] = evidence_items
+        return (
+            {
+                "has_answer": True,
+                "answer": (
+                    "Rivetlane Metals Distribution supplied the steel. "
+                    "Arcbeam Rolling Works manufactured it. The "
+                    "manufacturer's GSTIN is 05DEMOX0105A1ZX."
+                ),
+                "potential_conflict": False,
+            },
+            "available",
+        )
+
+    monkeypatch.setattr(rag_routes, "search_scoped", fake_search)
+    monkeypatch.setattr(rag_routes, "generate_llm_answer", fake_llm)
+
+    response = setup["client"].post(
+        ask_url(setup),
+        headers=setup["headers"],
+        json={"question": question, "top_k": 5},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+
+    assert len(search_calls) > 1
+    assert any("GSTIN" in query for query in search_calls)
+    assert any("supplier" in query.lower() for query in search_calls)
+
+    evidence_document_ids = {
+        item["document_id"] for item in llm_inputs["evidence"]
+    }
+    assert evidence_document_ids == {
+        setup["document_one"].id,
+        setup["document_two"].id,
+    }
+
+    assert payload["answer_mode"] == "llm"
+    assert len(payload["citations"]) == 2
+    assert {
+        item["document_id"] for item in payload["citations"]
+    } == evidence_document_ids
+
+
+def test_compound_question_does_not_return_partial_extractive_answer(
+    rag_setup,
+    monkeypatch,
+):
+    setup = rag_setup
+    from backend import rag_routes
+
+    question = (
+        "Who supplied the steel, who manufactured it, and what is "
+        "the manufacturer's GSTIN?"
+    )
+
+    monkeypatch.setattr(
+        rag_routes,
+        "search_scoped",
+        lambda **kwargs: [
+            evidence(
+                setup["document_one"],
+                "Supplier: Rivetlane Metals Distribution.",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        rag_routes,
+        "generate_llm_answer",
+        lambda question, evidence_items: (None, "provider_error"),
+    )
+
+    response = setup["client"].post(
+        ask_url(setup),
+        headers=setup["headers"],
+        json={"question": question},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "insufficient_evidence"
+    assert payload["answer_mode"] == "abstention"
+    assert payload["provider_status"] == "provider_error"
+    assert payload["citations"] == []

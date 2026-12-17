@@ -70,64 +70,175 @@ def split_into_chunks(text: str):
     return chunks
 
 
+def _prepare_ocr_image(image: Image.Image, scale: float = 1.5) -> Image.Image:
+    """
+    Prepare a copy for OCR without altering the stored source document.
+    Grayscale + autocontrast + modest upscaling improves faint scans.
+    Avoid aggressive binarization because it can erase thin handwriting.
+    """
+    image = ImageOps.exif_transpose(image).convert("L")
+    image = ImageOps.autocontrast(image)
+    if scale and scale != 1.0:
+        image = image.resize(
+            (max(1, round(image.width * scale)),
+             max(1, round(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return image
+
+
+def _ocr_lines(data):
+    """Group OCR words into visual lines, preserving reading order."""
+    grouped = {}
+    for index, raw_word in enumerate(data.get("text", [])):
+        word = str(raw_word).strip()
+        if not word:
+            continue
+
+        try:
+            confidence = float(data["conf"][index])
+        except (ValueError, TypeError, KeyError):
+            confidence = -1.0
+
+        key = (
+            int(data.get("block_num", [0] * len(data["text"]))[index]),
+            int(data.get("par_num", [0] * len(data["text"]))[index]),
+            int(data.get("line_num", [index] * len(data["text"]))[index]),
+        )
+        item = {
+            "text": word,
+            "confidence": confidence,
+            "left": int(data["left"][index]),
+            "top": int(data["top"][index]),
+            "width": int(data["width"][index]),
+            "height": int(data["height"][index]),
+        }
+        grouped.setdefault(key, []).append(item)
+
+    lines = []
+    for items in grouped.values():
+        items.sort(key=lambda item: item["left"])
+        lines.append(items)
+
+    lines.sort(key=lambda items: (
+        min(item["top"] for item in items),
+        min(item["left"] for item in items),
+    ))
+    return lines
+
+
+def build_ocr_warnings(words, text):
+    """
+    Turn weak OCR into an explicit review signal.
+    This does not guess or auto-correct uncertain handwritten values.
+    """
+    warnings = []
+    low_confidence = [
+        word for word in words
+        if 0 <= word.get("confidence", -1) < 50
+    ]
+
+    for word in low_confidence:
+        warnings.append(
+            f"Low OCR confidence ({word['confidence']:.0f}) "
+            f"for word '{word['text']}'"
+        )
+
+    very_low = [
+        word for word in words
+        if 0 <= word.get("confidence", -1) < 20
+    ]
+
+    if len(low_confidence) >= 3 or very_low:
+        warnings.append(
+            "Handwritten or otherwise unclear content detected: "
+            "review the highlighted low-confidence regions against the original page. "
+            "Do not rely on uncertain quantities, names, or annotations without verification."
+        )
+
+    lowered = (text or "").lower()
+    ambiguity_markers = (
+        "struck-out",
+        "struck out",
+        "intentionally not legible",
+        "not legible",
+        "illegible",
+        "crossed-out",
+        "crossed out",
+    )
+    if any(marker in lowered for marker in ambiguity_markers):
+        warnings.append(
+            "The source identifies a crossed-out or intentionally illegible mark. "
+            "It has not been interpreted; manual review is required."
+        )
+
+    return warnings
+
+
 def extract_image_data(
     image: Image.Image,
     coordinate_scale: float = 1.0,
     existing_text: str = "",
     existing_blocks=None,
 ):
-    image = ImageOps.exif_transpose(image).convert("RGB")
+    original = ImageOps.exif_transpose(image).convert("RGB")
+    upscale = 1.5
+    prepared = _prepare_ocr_image(original, scale=upscale)
 
-    data = pytesseract.image_to_data(
-        image,
-        lang=OCR_LANGUAGE,
-        output_type=Output.DICT,
-        config="--psm 3",
-    )
+    # Different page segmentation modes help with both dense tables and
+    # sparse handwritten annotations. Keep the candidate with the strongest
+    # average word confidence; never synthesize text between candidates.
+    candidates = []
+    for psm in (6, 11):
+        data = pytesseract.image_to_data(
+            prepared,
+            lang=OCR_LANGUAGE,
+            output_type=Output.DICT,
+            config=f"--oem 3 --psm {psm}",
+        )
+        lines = _ocr_lines(data)
+        items = [item for line in lines for item in line]
+        valid_confidences = [
+            item["confidence"] for item in items
+            if item["confidence"] >= 0
+        ]
+        average_confidence = (
+            sum(valid_confidences) / len(valid_confidences)
+            if valid_confidences else -1
+        )
+        # Slightly favor a candidate that retains more words when confidence
+        # is effectively tied, without allowing a single high-confidence word
+        # to beat a complete page transcription.
+        score = average_confidence + min(len(items), 80) * 0.05
+        candidates.append((score, lines))
+
+    _, selected_lines = max(candidates, key=lambda candidate: candidate[0])
 
     words = []
-    warnings = []
+    output_lines = []
+    for line in selected_lines:
+        line_words = []
+        for item in line:
+            bbox = [
+                round(item["left"] * coordinate_scale / upscale, 2),
+                round(item["top"] * coordinate_scale / upscale, 2),
+                round((item["left"] + item["width"]) * coordinate_scale / upscale, 2),
+                round((item["top"] + item["height"]) * coordinate_scale / upscale, 2),
+            ]
+            word = {
+                "text": item["text"],
+                "bbox": bbox,
+                "confidence": item["confidence"],
+            }
+            words.append(word)
+            line_words.append(item["text"])
+        if line_words:
+            output_lines.append(" ".join(line_words))
 
-    for index, raw_word in enumerate(data["text"]):
-        word = raw_word.strip()
-
-        if not word:
-            continue
-
-        try:
-            confidence = float(data["conf"][index])
-        except (ValueError, TypeError):
-            confidence = -1
-
-        x = int(data["left"][index])
-        y = int(data["top"][index])
-        width = int(data["width"][index])
-        height = int(data["height"][index])
-
-        bbox = [
-            round(x * coordinate_scale, 2),
-            round(y * coordinate_scale, 2),
-            round((x + width) * coordinate_scale, 2),
-            round((y + height) * coordinate_scale, 2),
-        ]
-
-        words.append({
-            "text": word,
-            "bbox": bbox,
-            "confidence": confidence,
-        })
-
-        if 0 <= confidence < 50:
-            warnings.append(
-                f"Low OCR confidence ({confidence:.0f}) "
-                f"for word '{word}'"
-            )
-
-    ocr_text = " ".join(
-        word["text"] for word in words
-    ).strip()
-
+    ocr_text = "\\n".join(output_lines).strip()
     final_text = ocr_text or existing_text
+
+    warnings = build_ocr_warnings(words, final_text)
 
     return {
         "text": final_text,

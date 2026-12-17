@@ -1,7 +1,5 @@
-.env
-venv/
-__pycache__/
-*.db# Secrets and environment
+
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
@@ -17,14 +15,17 @@ env/
 
 # Databases
 *.db
+*.db-journal
 *.sqlite
 *.sqlite3
+*.sqlite-shm
+*.sqlite-wal
 
 # Uploaded documents and generated data
 uploads/
 data/
 
-# ML model and cache files
+# ML models and caches
 .cache/
 cache/
 models/
@@ -36,11 +37,15 @@ htmlcov/
 .idea/
 .vscode/
 
-# Node
+# Node.js
 node_modules/
 dist/
 build/
 
-# OS
+# Logs
+*.log
+
+# Operating system
+.DS_Store
 Thumbs.db
 Desktop.ini
