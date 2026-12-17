@@ -7,6 +7,7 @@ import time
 import threading
 
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,7 +16,7 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
-from backend.models import User, Document
+from backend.models import User, Document, InvoiceExtraction
 from backend.dependencies import (
     get_current_user,
     get_authorized_client,
@@ -28,7 +29,9 @@ router = APIRouter(tags=["RAG"])
 
 CACHE_TTL_SECONDS = 60
 CACHE_MAX_ITEMS = 256
-PROMPT_VERSION = "rag-v2"
+
+# Bump this whenever answer-generation logic changes.
+PROMPT_VERSION = "rag-v3-structured-invoices"
 
 
 STOP_WORDS = {
@@ -252,6 +255,237 @@ def extractive_answer(question, results):
     return " ".join(selected) if selected else None
 
 
+# ---------------------------------------------------------
+# STRUCTURED INVOICE QUESTION ANSWERING
+# ---------------------------------------------------------
+
+def detect_invoice_field(question):
+    """
+    Identify questions that should use structured invoice fields
+    rather than free-text sentence extraction.
+    """
+
+    q = question.lower()
+
+    patterns = [
+        (
+            "total_amount",
+            r"\b(invoice\s+total|total\s+amount|grand\s+total|"
+            r"amount\s+due|amount\s+payable|net\s+payable|"
+            r"how\s+much\s+is\s+the\s+invoice)\b",
+        ),
+        (
+            "invoice_number",
+            r"\b(invoice\s+(number|no\.?|#)|bill\s+number|"
+            r"document\s+number)\b",
+        ),
+        (
+            "vendor",
+            r"\b(vendor|supplier|seller)\b",
+        ),
+        (
+            "invoice_date",
+            r"\b(invoice\s+date|date\s+of\s+invoice|"
+            r"when\s+was\s+the\s+invoice\s+issued)\b",
+        ),
+        (
+            "currency",
+            r"\b(currency|which\s+currency)\b",
+        ),
+    ]
+
+    for field_name, pattern in patterns:
+        if re.search(pattern, q):
+            return field_name
+
+    return None
+
+
+def format_invoice_value(field_name, value, currency=None):
+    """
+    Format structured values for a clear chat response.
+    Missing values are never silently converted to zero.
+    """
+
+    if value is None:
+        return None
+
+    if field_name == "total_amount":
+        try:
+            amount = Decimal(str(value))
+            currency = currency or "Currency not identified"
+            return f"{currency} {amount:,.2f}"
+        except (InvalidOperation, ValueError):
+            return str(value)
+
+    return str(value)
+
+
+def structured_invoice_answer(
+    db,
+    firm_id,
+    client_id,
+    question,
+    document_id=None,
+):
+    """
+    Answer supported invoice-field questions from structured extraction.
+
+    The query is always restricted to the authenticated firm and client.
+    Only Ready and indexed documents are considered.
+    """
+
+    field_name = detect_invoice_field(question)
+
+    if not field_name:
+        return None
+
+    query = (
+        db.query(InvoiceExtraction, Document)
+        .join(
+            Document,
+            Document.id == InvoiceExtraction.document_id,
+        )
+        .filter(
+            Document.firm_id == firm_id,
+            Document.client_id == client_id,
+            Document.status == "Ready",
+            Document.extraction_status == "Ready",
+            Document.indexing_status == "Ready",
+        )
+    )
+
+    if document_id is not None:
+        query = query.filter(Document.id == document_id)
+
+    records = query.order_by(Document.id.asc()).all()
+
+    # No structured invoice record? Let normal RAG try instead.
+    if not records:
+        return None
+
+    answers = []
+    citations = []
+    evidence_items = []
+    seen_citations = set()
+
+    for record, document in records:
+        try:
+            payload = json.loads(record.data_json)
+        except (TypeError, json.JSONDecodeError):
+            continue
+
+        field = payload.get(field_name) or {}
+
+        # Expected field shape:
+        # {"value": ..., "status": "found", "evidence": [...]}
+        value = field.get("value")
+        field_status = field.get("status", "missing")
+        field_evidence = field.get("evidence") or []
+
+        if field_status != "found" or value is None:
+            continue
+
+        currency_field = payload.get("currency") or {}
+        currency = currency_field.get("value")
+
+        formatted_value = format_invoice_value(
+            field_name,
+            value,
+            currency,
+        )
+
+        answers.append({
+            "filename": document.filename,
+            "value": formatted_value,
+            "document_id": document.id,
+        })
+
+        for source in field_evidence:
+            page_number = source.get("page_number")
+
+            if not page_number:
+                continue
+
+            excerpt = source.get("text") or ""
+
+            citation_key = (
+                document.id,
+                page_number,
+                excerpt,
+            )
+
+            if citation_key in seen_citations:
+                continue
+
+            seen_citations.add(citation_key)
+
+            item = {
+                "document_id": document.id,
+                "filename": document.filename,
+                "page_number": page_number,
+                "content": excerpt,
+                "similarity": 1.0,
+            }
+
+            evidence_items.append({
+                "document_id": document.id,
+                "filename": document.filename,
+                "page_number": page_number,
+                "excerpt": excerpt,
+                "similarity": 1.0,
+            })
+
+            citations.append(
+                build_citation(firm_id, client_id, item)
+            )
+
+    if not answers:
+        return {
+            "question": question,
+            "document_id": document_id,
+            "status": "insufficient_evidence",
+            "answer": (
+                "The requested invoice field was not reliably "
+                "extracted. It may be missing or require manual review."
+            ),
+            "answer_mode": "structured",
+            "provider_status": "not_used",
+            "evidence": [],
+            "citations": [],
+            "potential_conflict": False,
+            "cache_hit": False,
+        }
+
+    # One invoice: return the value directly.
+    if len(answers) == 1:
+        answer = answers[0]["value"]
+    else:
+        # Multiple invoices: identify each value rather than
+        # incorrectly combining unrelated documents.
+        answer = "I found these values:\n" + "\n".join(
+            f"• {item['filename']}: {item['value']}"
+            for item in answers
+        )
+
+    return {
+        "question": question,
+        "document_id": document_id,
+        "status": "answered",
+        "answer": answer,
+        "answer_mode": "structured",
+        "provider_status": "not_used",
+        "evidence": evidence_items,
+        "citations": citations,
+        "potential_conflict": False,
+        "cache_hit": False,
+    }
+
+
+# ---------------------------------------------------------
+# OPTIONAL LLM ANSWERING
+# ---------------------------------------------------------
+
 def generate_llm_answer(question, evidence):
     api_key = os.getenv("OPENAI_API_KEY")
 
@@ -337,6 +571,10 @@ Evidence:
         return None, "provider_error"
 
 
+# ---------------------------------------------------------
+# MAIN WORKSPACE QUESTION ROUTE
+# ---------------------------------------------------------
+
 @router.post("/firms/{firm_id}/clients/{client_id}/ask")
 def ask_workspace(
     firm_id: int,
@@ -409,6 +647,20 @@ def ask_workspace(
             "cache_hit": True,
         }
 
+    # FIRST: use structured invoice extraction where applicable.
+    structured_response = structured_invoice_answer(
+        db=db,
+        firm_id=firm_id,
+        client_id=client_id,
+        question=question,
+        document_id=data.document_id,
+    )
+
+    if structured_response is not None:
+        response_cache.set(cache_key, structured_response)
+        return structured_response
+
+    # OTHERWISE: use normal semantic retrieval and RAG.
     try:
         results = search_scoped(
             db=db,
